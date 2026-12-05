@@ -739,13 +739,14 @@ namespace Pixport
             if (MoveMode)
             {
                 part += "\r\nRemoved " + Naming.Plural(r.DeletedFromPhone, "item") + " from the iPhone (each one has a checked copy here).";
-                int kept = r.KeptIncompleteGroups + r.KeptNoVerifiedCopy + r.DeleteRefused;
+                int kept = r.KeptIncompleteGroups + r.KeptNoVerifiedCopy + r.DeleteRefused + r.KeptAfterReadError;
                 if (kept > 0)
                 {
                     var why = new List<string>();
                     if (r.KeptIncompleteGroups > 0) why.Add(r.KeptIncompleteGroups.ToString("N0") + " because another part of the same Live Photo or edited photo isn't backed up");
                     if (r.KeptNoVerifiedCopy > 0) why.Add(r.KeptNoVerifiedCopy.ToString("N0") + " because their copy here is missing or not identical");
                     if (r.DeleteRefused > 0) why.Add(r.DeleteRefused.ToString("N0") + " because the iPhone refused");
+                    if (r.KeptAfterReadError > 0) why.Add(r.KeptAfterReadError.ToString("N0") + " because they were copied after a read error (the next Move re-checks and removes them)");
                     part += "\r\nKept " + Naming.Plural(kept, "item") + " on the iPhone: " + string.Join("; ", why) + ".";
                 }
                 if (!string.IsNullOrEmpty(r.DeleteMessage)) part += "\r\n" + r.DeleteMessage;
@@ -909,7 +910,7 @@ namespace Pixport
                 closeWhenStopped = true;
                 StopBackup();
                 // If the phone stops responding mid-file, don't keep the user waiting forever.
-                var giveUp = new System.Windows.Forms.Timer { Interval = 15000 };
+                var giveUp = new System.Windows.Forms.Timer { Interval = 120000 }; // a large video can take a while to finish
                 giveUp.Tick += (s, a) => { giveUp.Stop(); Environment.Exit(0); };
                 giveUp.Start();
                 return;

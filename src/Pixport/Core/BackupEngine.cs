@@ -125,6 +125,9 @@ namespace Pixport.Core
         /// <summary>Items the phone refused to delete.</summary>
         public int DeleteRefused { get; set; }
 
+        /// <summary>Items copied after a read error in this run: kept on the phone until a later run re-checks them.</summary>
+        public int KeptAfterReadError { get; set; }
+
         /// <summary>Why deleting stopped or didn't happen (null if all went well).</summary>
         public string DeleteMessage { get; set; }
     }
@@ -232,7 +235,8 @@ namespace Pixport.Core
             Report(state, force: true);
             if (move != null)
                 log.Info($"Move: deleted {result.DeletedFromPhone} from the phone; kept {result.KeptIncompleteGroups} (other part of the photo not backed up), " +
-                         $"{result.KeptNoVerifiedCopy} (no identical copy in the backup), {result.DeleteRefused} refused by the phone.");
+                         $"{result.KeptNoVerifiedCopy} (no identical copy in the backup), {result.KeptAfterReadError} (copied after a read error), " +
+                         $"{result.DeleteRefused} refused by the phone.");
             log.Info($"Backup finished: {result.Outcome}. Read {result.Found} items, copied {result.Copied} ({Naming.FormatBytes(result.BytesCopied)}), " +
                      $"already backed up {result.AlreadyBackedUp}, failed {result.Failed}, took {result.Elapsed}." +
                      (result.Selection != null ? " Covered " + result.Selection.TakenItems + " items, " +
@@ -554,21 +558,23 @@ namespace Pixport.Core
                             var buffer = new byte[1024 * 1024];
                             int n;
                             long received = 0;
-                            while ((n = src.Read(buffer, 0, buffer.Length)) > 0)
+                            while ((n = src.Read(buffer, 0, buffer.Length)) > 0) // read to the end (see Download)
                             {
-                                ct.ThrowIfCancellationRequested();
                                 sha.TransformBlock(buffer, 0, n, null, 0);
                                 received += n;
                             }
                             sha.TransformFinalBlock(new byte[0], 0, 0);
                             if (received == 0) throw new InvalidDataException("The phone sent an empty file.");
+                            if (file.Size > 0 && received != file.Size) throw new TransferMismatchException(file, received);
                             phoneHash = sha.Hash;
                         }
                     }
                     catch (OperationCanceledException) { throw; }
+                    catch (TransferMismatchException) { throw; }
                     catch (Exception ex)
                     {
                         last = ex;
+                        state.HadReadError = true;
                         if (session.IsDisconnectError(ex)) throw;
                     }
                 }
@@ -586,6 +592,14 @@ namespace Pixport.Core
             catch (OperationCanceledException)
             {
                 throw;
+            }
+            catch (TransferMismatchException ex)
+            {
+                move.NoVerifiedCopy.Add(file);
+                result.Outcome = BackupOutcome.DeviceLost;
+                result.Message = MismatchAdvice;
+                log.Error($"Stopped: {ex.Message}");
+                return ExistingCopy.PhoneGone;
             }
             catch (Exception ex)
             {
@@ -622,7 +636,12 @@ namespace Pixport.Core
                 consecutiveFailures = 0;
                 if (move != null)
                 {
-                    if (outcome.Verified) move.Verified.Add(file);
+                    if (outcome.Verified && state.HadReadError)
+                    {
+                        move.KeptAfterReadError.Add(file);
+                        log.Info($"Keeping on the phone for now: {file.SourcePath} - copied after a read error; it will be re-checked next time.");
+                    }
+                    else if (outcome.Verified) move.Verified.Add(file);
                     else
                     {
                         move.NoVerifiedCopy.Add(file);
@@ -646,6 +665,16 @@ namespace Pixport.Core
             catch (OperationCanceledException)
             {
                 throw;
+            }
+            catch (TransferMismatchException ex)
+            {
+                result.Failed++;
+                state.Snapshot.Failed++;
+                result.FailedItems.Add(file.SourcePath + "  -  " + ex.Message);
+                result.Outcome = BackupOutcome.DeviceLost;
+                result.Message = MismatchAdvice;
+                log.Error($"Stopped: {ex.Message}");
+                return false;
             }
             catch (DiskFullException ex)
             {
@@ -703,7 +732,19 @@ namespace Pixport.Core
                 string temp = Path.Combine(staging, Guid.NewGuid().ToString("N") + ".part");
                 try
                 {
-                    long received = Download(session, file, temp, bytesBefore, state, verify, out byte[] hash, ct);
+                    long received;
+                    byte[] hash;
+                    try
+                    {
+                        received = Download(session, file, temp, bytesBefore, state, verify, out hash, ct);
+                    }
+                    catch (Exception ex) when (!(ex is OperationCanceledException) && !IsDiskFull(ex))
+                    {
+                        // A failed read can leave the phone's transfer out of step; remember it (see Move mode).
+                        if (!state.HadReadError) log.Warn("Read error from the phone; items copied from now on are only moved after a later re-check.");
+                        state.HadReadError = true;
+                        throw;
+                    }
                     Verify(file, temp, received);
                     return Place(options, file, temp, received, hash, dest, index);
                 }
@@ -717,6 +758,7 @@ namespace Pixport.Core
                     TryDelete(temp);
                     state.Snapshot.BytesDone = bytesBefore;
                     if (IsDiskFull(ex)) throw new DiskFullException(ex);
+                    if (ex is TransferMismatchException) throw; // retrying would read more out-of-step data
                     last = ex;
                     if (session.IsDisconnectError(ex)) throw;
                     if (attempt < attempts)
@@ -741,9 +783,10 @@ namespace Pixport.Core
             {
                 var buffer = new byte[1024 * 1024];
                 int n;
+                // No cancellation check inside the loop on purpose: abandoning a transfer half-way can leave the rest of
+                // the file in the iPhone's pipe, which it then sends as the start of the next file. Stop happens between files.
                 while ((n = src.Read(buffer, 0, buffer.Length)) > 0)
                 {
-                    ct.ThrowIfCancellationRequested();
                     dst.Write(buffer, 0, n);
                     sha?.TransformBlock(buffer, 0, n, null, 0);
                     received += n;
@@ -767,14 +810,23 @@ namespace Pixport.Core
                 throw new InvalidDataException("The phone sent an empty file.");
             if (file.Size > 0 && received != file.Size)
             {
-                // With "Transfer to Mac or PC: Automatic" the iPhone converts HEIC to JPEG on the fly,
-                // so the size can legitimately differ. Accept it only if the file is structurally complete.
-                if (!MediaInspector.LooksComplete(temp))
-                    throw new InvalidDataException($"Incomplete transfer ({received:N0} of {file.Size:N0} bytes).");
-                log.Warn($"{file.SourcePath}: phone reported {file.Size:N0} bytes but sent {received:N0}; the file is complete " +
-                         "(the iPhone probably converted it), keeping it.");
+                // Never accept this. It is how a transfer that is out of step shows up: after an interrupted or failed
+                // read, the iPhone can send the *previous* file's data for the next request.
+                throw new TransferMismatchException(file, received);
             }
         }
+
+        /// <summary>The phone sent a different amount of data than it listed for the file: the transfer is out of step.</summary>
+        private sealed class TransferMismatchException : Exception
+        {
+            public TransferMismatchException(DeviceFile file, long received)
+                : base($"The iPhone sent {received:N0} bytes for {file.Name}, which it lists as {file.Size:N0} bytes.") { }
+        }
+
+        private const string MismatchAdvice =
+            "The iPhone sent data that didn't match the file Pixport asked for, so Pixport stopped to be safe " +
+            "(nothing wrong was saved, and nothing was deleted from the iPhone). Unplug the iPhone, plug it back in, " +
+            "and start again: it continues where it left off.";
 
         private CopyOutcome Place(BackupOptions options, DeviceFile file, string temp, long received, byte[] receivedHash, string dest, BackupIndex index)
         {
@@ -822,6 +874,7 @@ namespace Pixport.Core
         {
             public readonly HashSet<DeviceFile> Verified = new HashSet<DeviceFile>();
             public readonly HashSet<DeviceFile> NoVerifiedCopy = new HashSet<DeviceFile>();
+            public readonly HashSet<DeviceFile> KeptAfterReadError = new HashSet<DeviceFile>();
             public readonly List<string> GroupOrder = new List<string>();
             public readonly Dictionary<string, List<DeviceFile>> Groups = new Dictionary<string, List<DeviceFile>>(StringComparer.Ordinal);
 
@@ -858,6 +911,7 @@ namespace Pixport.Core
         private void DeleteVerified(IDeviceSession session, MoveTracker move, BackupResult result, RunState state, CancellationToken ct)
         {
             result.KeptNoVerifiedCopy = move.NoVerifiedCopy.Count;
+            result.KeptAfterReadError = move.KeptAfterReadError.Count;
             var toDelete = new List<DeviceFile>();
             foreach (var key in move.GroupOrder)
             {
@@ -941,6 +995,7 @@ namespace Pixport.Core
             public Stopwatch CopyClock;
             public bool PlannedRemainingKnown;
             public bool ListingDone;
+            public bool HadReadError;       // a read from the phone failed during this run
             public long QueuedNewBytes;     // estimate: new bytes still waiting in the queue
             public long LastReportTicks = -1;
             public readonly Stopwatch Clock = Stopwatch.StartNew();

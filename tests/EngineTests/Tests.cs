@@ -67,7 +67,17 @@ namespace Pixport.Tests
             Events.Add("copy " + file.Name);
             OnOpen?.Invoke(file);
             if (!Alive || it.Disconnect) { Alive = false; throw new FakeDisconnect(); }
-            if (it.AlwaysFail || it.Opens <= it.FailFirstN) throw new IOException("A device attached to the system is not functioning.");
+            if (it.AlwaysFail || it.Opens <= it.FailFirstN)
+            {
+                if (OutOfStepAfterError && leftover == null) leftover = it.Data;
+                throw new IOException("The system cannot read from the specified device.");
+            }
+            if (leftover != null)
+            {
+                var stale = leftover;
+                leftover = it.Data;
+                return new MemoryStream(stale, false);
+            }
             if (it.CutOffWithError) return new FailingStream(it.Data, it.Data.Length / 2);
             if (it.ShortWithoutError) return new MemoryStream(it.Data, 0, it.Data.Length / 2, false);
             return new MemoryStream(it.Data, false);
@@ -78,6 +88,9 @@ namespace Pixport.Tests
         /// <summary>Like an iPhone with iCloud Photos on: deletes are refused.</summary>
         public bool RefuseDeletes;
         public int DeleteCalls;
+        /// <summary>Like the real iPhone after an interrupted read: every later request returns the previous request's data.</summary>
+        public bool OutOfStepAfterError;
+        private byte[] leftover;
 
         public bool TryDelete(DeviceFile file, out string error)
         {
@@ -464,22 +477,24 @@ namespace Pixport.Tests
                 s.Items.Add(new FakeItem { Path = Dcim + @"100APPLE\IMG_0001.MOV", Data = A("video.mov"), CutOffWithError = true });
                 s.Items.Add(new FakeItem { Path = Dcim + @"100APPLE\IMG_0002.JPG", Data = A("jpeg_exif.jpg"), ShortWithoutError = true });
                 var r = Run(s, d);
-                Eq(2, r.Failed, "both failed");
+                Eq(2, r.Failed, "both failed (the second stops the run)");
+                Eq(BackupOutcome.DeviceLost, r.Outcome, "stopped at the short file");
                 Eq(0, AllFiles(d).Count, "nothing written");
                 Eq(0, Directory.GetFiles(d, "*.part", SearchOption.AllDirectories).Length, "no temp files");
             });
 
-            Test("iPhone converted the file (size differs but file complete): kept", () =>
+            Test("Size differs from what the phone listed: never accepted, the run stops", () =>
             {
                 var d = NewDest();
                 var s = new FakeSession();
                 var data = A("jpeg_exif.jpg");
                 s.Items.Add(new FakeItem { Path = Dcim + @"100APPLE\IMG_0001.HEIC", Data = data, ReportedSize = data.Length + 5000 });
+                s.Items.Add(new FakeItem { Path = Dcim + @"100APPLE\IMG_0002.JPG", Data = A("jpeg_exif_le.jpg") });
                 var r = Run(s, d);
-                Eq(1, r.Copied, "copied");
-                Eq(0, r.Failed, "failed");
-                var r2 = Run(s, d);
-                Eq(0, r2.Copied, "not copied again");
+                Eq(BackupOutcome.DeviceLost, r.Outcome, "stopped");
+                Eq(0, r.Copied, "nothing copied");
+                Eq(0, AllFiles(d).Count, "nothing saved");
+                Check(r.Message.Contains("didn't match"), "message: " + r.Message);
             });
 
             Test("Phone unplugged mid-backup: stops cleanly, resumes later", () =>
@@ -516,11 +531,11 @@ namespace Pixport.Tests
                 s.OnOpen = f => { if (++opened == 3) cts.Cancel(); };
                 var r = Run(s, d, ct: cts.Token);
                 Eq(BackupOutcome.Cancelled, r.Outcome, "outcome");
-                Eq(2, r.Copied, "copied before cancel");
-                Eq(2, AllFiles(d).Count, "files present");
+                Eq(3, r.Copied, "the file being copied when Stop was pressed is finished, then it stops");
+                Eq(3, AllFiles(d).Count, "files present");
                 Eq(0, Directory.GetFiles(d, "*.part", SearchOption.AllDirectories).Length, "no temp files");
                 var r2 = Run(StandardPhone(), d);
-                Eq(7, r2.Copied, "rest copied on resume");
+                Eq(6, r2.Copied, "rest copied on resume");
             });
 
             Test("Too many failures in a row: gives up", () =>
@@ -845,6 +860,54 @@ namespace Pixport.Tests
                 Eq(3, r.Copied, "copied");
                 Eq(3, s.Items.Count(i => i.Deleted), "deleted");
                 Check(s.Items.Where(i => i.Deleted).All(i => i.DeviceDate.Value.Year <= 2021 || i.DeviceDate.Value == new DateTime(2022, 3, 10)), "the oldest three");
+            });
+
+            // ---------------------------------------------------------- the bug seen on a real iPhone (12/05)
+
+            Test("Phone out of step after a read error: stops, saves nothing wrong", () =>
+            {
+                var d = NewDest();
+                var s = new FakeSession { OutOfStepAfterError = true };
+                s.Items.Add(new FakeItem { Path = Dcim + @"202603_a\IMG_4846.JPG", Data = A("jpeg_exif.jpg"), DeviceDate = new DateTime(2026, 3, 9), FailFirstN = 2 });
+                s.Items.Add(new FakeItem { Path = Dcim + @"202603_a\IMG_4845.JPG", Data = A("jpeg_exif_le.jpg"), DeviceDate = new DateTime(2026, 3, 8) });
+                s.Items.Add(new FakeItem { Path = Dcim + @"202603_a\IMG_4844.JPG", Data = A("jpeg_nodate.jpg"), DeviceDate = new DateTime(2026, 3, 7) });
+                var r = Run(s, d, o => { o.Amount = BackupAmount.Percentage; o.Percent = 100; o.NewestFirst = true; });
+                Eq(BackupOutcome.DeviceLost, r.Outcome, "stopped");
+                foreach (var f in Directory.GetFiles(d, "*.JPG", SearchOption.AllDirectories))
+                {
+                    var name = Path.GetFileName(f);
+                    var original = s.Items.Single(i => i.Path.EndsWith(name)).Data;
+                    Check(File.ReadAllBytes(f).SequenceEqual(original), "every saved file has its own content: " + name);
+                }
+                Check(!File.Exists(Directory.GetFiles(d, "IMG_4845.JPG", SearchOption.AllDirectories).FirstOrDefault() ?? "x"), "the out-of-step file was not saved");
+                Check(r.Message.Contains("Unplug"), "tells the user what to do: " + r.Message);
+            });
+
+            Test("Phone out of step during a Move: nothing is deleted", () =>
+            {
+                var s = new FakeSession { OutOfStepAfterError = true };
+                s.Items.Add(new FakeItem { Path = Dcim + @"202603_a\IMG_0001.JPG", Data = A("jpeg_exif.jpg"), DeviceDate = new DateTime(2026, 3, 1) });
+                s.Items.Add(new FakeItem { Path = Dcim + @"202603_a\IMG_0002.JPG", Data = A("jpeg_exif_le.jpg"), DeviceDate = new DateTime(2026, 3, 2), FailFirstN = 1 });
+                s.Items.Add(new FakeItem { Path = Dcim + @"202603_a\IMG_0003.JPG", Data = A("jpeg_nodate.jpg"), DeviceDate = new DateTime(2026, 3, 3) });
+                var r = Run(s, NewDest(), o => o.DeleteFromPhone = true);
+                Eq(BackupOutcome.DeviceLost, r.Outcome, "stopped");
+                Eq(0, s.DeleteCalls, "nothing deleted");
+            });
+
+            Test("Move: items copied after a read error stay on the phone until re-checked next time", () =>
+            {
+                var d = NewDest();
+                var s = StandardPhone(); // copy order: 0004 (dated), 0001, 0002, 0003, 0006...
+                s.Items.Single(i => i.Path.EndsWith("IMG_0003.MOV")).FailFirstN = 1;
+                var r = Run(s, d, o => o.DeleteFromPhone = true);
+                Eq(BackupOutcome.Completed, r.Outcome, "completed");
+                Eq(9, r.Copied, "all copied");
+                Eq(3, r.DeletedFromPhone, "the three copied before the read error were removed");
+                Eq(6, r.KeptAfterReadError, "the rest kept for now");
+                var r2 = Run(s, d, o => o.DeleteFromPhone = true);
+                Eq(0, r2.Copied, "nothing to copy next time");
+                Eq(6, r2.DeletedFromPhone, "re-checked against the phone and removed");
+                Check(s.Items.Where(i => !i.Path.EndsWith(".AAE")).All(i => i.Deleted), "everything moved");
             });
 
             Test("Ordering: by date, ties keep phone order, undated items last", () =>
