@@ -1,0 +1,53 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Pixport: back up iPhone photos and videos to a Windows PC over USB.
+    Targets .NET Framework 4.8, which is built into Windows 10 (1903+) and Windows 11,
+    so the result is a single small Pixport.exe with nothing to install.
+
+    Build on Windows:   dotnet build -c Release src\Pixport
+    Build on Linux:     install mono-devel (reference assemblies), then the same command.
+  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>12</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>Pixport</AssemblyName>
+    <RootNamespace>Pixport</RootNamespace>
+    <ApplicationIcon>AppIcon.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <Deterministic>true</Deterministic>
+    <DebugType>none</DebugType>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- Third-party MediaDevices source produces a few harmless warnings. -->
+    <NoWarn>$(NoWarn);CS0169;CS0414;CS0649;CS0618;CS0108;CS0114;CS1998;CS0168;CS0219;CS0162</NoWarn>
+
+    <Version>1.0.0</Version>
+    <Product>Pixport</Product>
+    <AssemblyTitle>Pixport - iPhone photo backup</AssemblyTitle>
+    <Description>Back up iPhone photos and videos to this PC over USB.</Description>
+    <Copyright>MIT License</Copyright>
+  </PropertyGroup>
+
+  <!-- Off Windows: compile against Mono's .NET Framework reference assemblies. -->
+  <PropertyGroup Condition="'$(OS)' != 'Windows_NT'">
+    <FrameworkPathOverride Condition="Exists('/usr/lib/mono/4.8-api')">/usr/lib/mono/4.8-api</FrameworkPathOverride>
+    <AutomaticallyUseReferenceAssemblyPackages Condition="Exists('/usr/lib/mono/4.8-api')">false</AutomaticallyUseReferenceAssemblyPackages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="System.Drawing" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- MediaDevices 1.10 (MIT) by Ralf Beckers, compiled in with small fixes - see third_party/MediaDevices/PATCHES.md -->
+    <Compile Include="../../third_party/MediaDevices/src/**/*.cs" Link="ThirdParty/MediaDevices/%(RecursiveDir)%(Filename)%(Extension)" />
+    <EmbeddedResource Include="AppIcon.ico" LogicalName="AppIcon.ico" />
+  </ItemGroup>
+
+</Project>
